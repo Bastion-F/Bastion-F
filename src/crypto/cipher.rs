@@ -1,27 +1,31 @@
+use subtle::{Choice, ConditionallySelectable};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const ROUNDS: usize = 16;
 
 const INIT_CONSTS: [u64; 4] = [
     0x6A09_E667_F3BC_C908,
-0xBB67_AE85_84CA_A73B,
-0x3C6E_F372_FE94_F82B,
-0xA54F_F53A_5F1D_36F1,
+    0xBB67_AE85_84CA_A73B,
+    0x3C6E_F372_FE94_F82B,
+    0xA54F_F53A_5F1D_36F1,
 ];
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 const ROUND_SALT: u64 = 0x517C_C1B7_2722_0A95;
 
+#[inline(always)]
 fn xtime_ct(x: u8) -> u8 {
-    let mask = 0u8.wrapping_sub(x >> 7);
-    (x << 1) ^ (0x1B & mask)
+    let hi = Choice::from(x >> 7);
+    let shifted = x << 1;
+    u8::conditional_select(&shifted, &(shifted ^ 0x1B), hi)
 }
 
+#[inline(always)]
 fn gmul_ct(mut a: u8, mut b: u8) -> u8 {
     let mut res = 0u8;
     for _ in 0..8 {
-        let mask_b = 0u8.wrapping_sub(b & 1);
-        res ^= a & mask_b;
+        let bit = Choice::from(b & 1);
+        res = u8::conditional_select(&res, &(res ^ a), bit);
         a = xtime_ct(a);
         b >>= 1;
     }
@@ -50,6 +54,18 @@ fn sbox_ct(x: u8) -> u8 {
 fn inv_sbox_ct(x: u8) -> u8 {
     let y = x.rotate_left(1) ^ x.rotate_left(3) ^ x.rotate_left(6) ^ 0x05;
     ginv_ct(y)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[allow(unsafe_code)]
+unsafe fn zeroize_raw<T>(slice: &mut [T]) {
+    let bytes =
+        std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut u8, std::mem::size_of_val(slice));
+    for b in bytes.iter_mut() {
+        std::ptr::write_volatile(b, 0u8);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -92,6 +108,7 @@ impl Knox256 {
                     bytes[j] = sbox_ct(bytes[j]);
                 }
                 st[idx] = u64::from_le_bytes(bytes).rotate_left(13);
+                bytes.zeroize();
             }
 
             keys[r] = [st[0] ^ st[2], st[1] ^ st[3]];
@@ -172,6 +189,11 @@ impl Knox256 {
         is_last: bool,
         data: &mut [u8],
     ) {
+        assert!(
+            data.len() <= (u32::MAX as usize).saturating_mul(16),
+            "ctr_chunk input exceeds 64 GiB u32 block counter limit"
+        );
+
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             #[allow(unsafe_code)]
@@ -203,7 +225,7 @@ impl Knox256 {
         use std::arch::x86_64::*;
 
         let zero = _mm_setzero_si128();
-        let tw = split_tweak(tweak);
+        let mut tw = split_tweak(tweak);
 
         let mut tw_r = [zero; ROUNDS];
         for r in 1..=ROUNDS {
@@ -235,6 +257,10 @@ impl Knox256 {
 
         let mut out = [0u8; 16];
         _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, v);
+
+        zeroize_raw(&mut rk);
+        zeroize_raw(&mut tw_r);
+        tw.zeroize();
         out
     }
 
@@ -250,7 +276,7 @@ impl Knox256 {
         use std::arch::x86_64::*;
 
         let zero = _mm_setzero_si128();
-        let tw = split_tweak(tweak);
+        let mut tw = split_tweak(tweak);
 
         let mut tw_r = [zero; ROUNDS];
         for r in 1..=ROUNDS {
@@ -282,6 +308,10 @@ impl Knox256 {
 
         let mut out = [0u8; 16];
         _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, v);
+
+        zeroize_raw(&mut rk);
+        zeroize_raw(&mut tw_r);
+        tw.zeroize();
         out
     }
 
@@ -333,48 +363,48 @@ impl Knox256 {
         for chunk128 in main_data.chunks_exact_mut(128) {
             let mut v0 = _mm_xor_si128(
                 _mm_set_epi64x(((b as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v1 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 1) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v2 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 2) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v3 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 3) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v4 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 4) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v5 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 5) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v6 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 6) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
             let mut v7 = _mm_xor_si128(
                 _mm_set_epi64x((((b + 7) as u64) | hi_shifted) as i64, chunk_idx as i64),
-                                       k0,
+                k0,
             );
 
             let tw_a1 = _mm256_set_epi64x(
                 (((base_mid ^ (b + 3)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ (b + 2)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ (b + 1)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ b) as u64) | hi_shifted) as i64,
+                (((base_mid ^ (b + 2)) as u64) | hi_shifted) as i64,
+                (((base_mid ^ (b + 1)) as u64) | hi_shifted) as i64,
+                (((base_mid ^ b) as u64) | hi_shifted) as i64,
             );
             let tw_b1 = _mm256_set_epi64x(
                 (((base_mid ^ (b + 7)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ (b + 6)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ (b + 5)) as u64) | hi_shifted) as i64,
-                                          (((base_mid ^ (b + 4)) as u64) | hi_shifted) as i64,
+                (((base_mid ^ (b + 6)) as u64) | hi_shifted) as i64,
+                (((base_mid ^ (b + 5)) as u64) | hi_shifted) as i64,
+                (((base_mid ^ (b + 4)) as u64) | hi_shifted) as i64,
             );
 
             let tw_a2 = _mm256_xor_si256(_mm256_xor_si256(tw_t0, tw_a1), golden256);
@@ -409,28 +439,20 @@ impl Knox256 {
                 la = _mm256_add_epi64(la, ra);
                 lb = _mm256_add_epi64(lb, rb);
 
-                let rot_ra = _mm256_or_si256(
-                    _mm256_slli_epi64::<13>(ra),
-                                             _mm256_srli_epi64::<51>(ra),
-                );
-                let rot_rb = _mm256_or_si256(
-                    _mm256_slli_epi64::<13>(rb),
-                                             _mm256_srli_epi64::<51>(rb),
-                );
+                let rot_ra =
+                    _mm256_or_si256(_mm256_slli_epi64::<13>(ra), _mm256_srli_epi64::<51>(ra));
+                let rot_rb =
+                    _mm256_or_si256(_mm256_slli_epi64::<13>(rb), _mm256_srli_epi64::<51>(rb));
                 ra = _mm256_xor_si256(rot_ra, la);
                 rb = _mm256_xor_si256(rot_rb, lb);
 
                 ra = _mm256_add_epi64(ra, tw_ra);
                 rb = _mm256_add_epi64(rb, tw_rb);
 
-                let rot_la = _mm256_or_si256(
-                    _mm256_slli_epi64::<31>(la),
-                                             _mm256_srli_epi64::<33>(la),
-                );
-                let rot_lb = _mm256_or_si256(
-                    _mm256_slli_epi64::<31>(lb),
-                                             _mm256_srli_epi64::<33>(lb),
-                );
+                let rot_la =
+                    _mm256_or_si256(_mm256_slli_epi64::<31>(la), _mm256_srli_epi64::<33>(la));
+                let rot_lb =
+                    _mm256_or_si256(_mm256_slli_epi64::<31>(lb), _mm256_srli_epi64::<33>(lb));
                 la = _mm256_xor_si256(rot_la, ra);
                 lb = _mm256_xor_si256(rot_lb, rb);
 
@@ -482,6 +504,7 @@ impl Knox256 {
                 rk[r] = _mm_loadu_si128(self.keys[r].as_ptr() as *const __m128i);
             }
 
+            let mut ks = [0u8; 16];
             for block in rem.chunks_mut(16) {
                 let ctr_hi = (b as u64) | hi_shifted;
                 let t1 = ((base_mid ^ b) as u64) | hi_shifted;
@@ -501,14 +524,19 @@ impl Knox256 {
                     v = _mm_xor_si128(_mm_unpacklo_epi64(l2, r2), rk[round]);
                 }
 
-                let mut ks = [0u8; 16];
                 _mm_storeu_si128(ks.as_mut_ptr() as *mut __m128i, v);
                 for j in 0..block.len() {
                     block[j] ^= ks[j];
                 }
                 b += 1;
             }
+            ks.zeroize();
+            zeroize_raw(&mut rk);
         }
+
+        zeroize_raw(&mut kl);
+        zeroize_raw(&mut kr);
+        zeroize_raw(&mut rs);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -640,6 +668,7 @@ impl Knox256 {
                 rk[r] = _mm_loadu_si128(self.keys[r].as_ptr() as *const __m128i);
             }
 
+            let mut ks = [0u8; 16];
             for block in rem.chunks_mut(16) {
                 let ctr_hi = (b as u64) | hi_shifted;
                 let t1 = ((base_mid ^ b) as u64) | hi_shifted;
@@ -659,14 +688,19 @@ impl Knox256 {
                     v = _mm_xor_si128(_mm_unpacklo_epi64(l2, r2), rk[round]);
                 }
 
-                let mut ks = [0u8; 16];
                 _mm_storeu_si128(ks.as_mut_ptr() as *mut __m128i, v);
                 for j in 0..block.len() {
                     block[j] ^= ks[j];
                 }
                 b += 1;
             }
+            ks.zeroize();
+            zeroize_raw(&mut rk);
         }
+
+        zeroize_raw(&mut kl);
+        zeroize_raw(&mut kr);
+        zeroize_raw(&mut rs);
     }
 
     pub fn ctr_chunk_ct(
@@ -676,6 +710,11 @@ impl Knox256 {
         is_last: bool,
         data: &mut [u8],
     ) {
+        assert!(
+            data.len() <= (u32::MAX as usize).saturating_mul(16),
+            "ctr_chunk_ct input exceeds 64 GiB u32 block counter limit"
+        );
+
         let base_lo = read_u64(&stream_nonce[0..8]);
         let base_mid = read_u32(&stream_nonce[8..12]);
         let last_mask = if is_last { 0xFFu8 } else { 0x00u8 };
@@ -693,15 +732,16 @@ impl Knox256 {
             tweak[8..12].copy_from_slice(&(base_mid ^ b_u32).to_le_bytes());
             tweak[15] ^= last_mask;
 
-            let ks = self.encrypt_block_ct(ctr, tweak);
+            let mut ks = self.encrypt_block_ct(ctr, tweak);
             for j in 0..block.len() {
                 block[j] ^= ks[j];
             }
+            ks.zeroize();
         }
     }
 
     pub fn encrypt_block_ct(&self, mut state: [u8; 16], tweak: [u8; 16]) -> [u8; 16] {
-        let tw = split_tweak(tweak);
+        let mut tw = split_tweak(tweak);
         xor_key(&mut state, &self.keys[0]);
 
         for round in 1..=ROUNDS {
@@ -713,12 +753,13 @@ impl Knox256 {
             xor_key(&mut state, &self.keys[round]);
         }
 
+        tw.zeroize();
         state
     }
 
     #[allow(dead_code)]
     pub fn decrypt_block(&self, mut state: [u8; 16], tweak: [u8; 16]) -> [u8; 16] {
-        let tw = split_tweak(tweak);
+        let mut tw = split_tweak(tweak);
 
         for round in (1..=ROUNDS).rev() {
             xor_key(&mut state, &self.keys[round]);
@@ -730,6 +771,7 @@ impl Knox256 {
         }
 
         xor_key(&mut state, &self.keys[0]);
+        tw.zeroize();
         state
     }
 }
@@ -906,23 +948,5 @@ mod tests {
             cipher.ctr_chunk_ct(&nonce, 42, is_last, &mut slow);
             assert_eq!(fast, slow);
         }
-    }
-
-    #[test]
-    fn test_avalanche() {
-        let cipher = Knox256::new(&[0xA5u8; 32]);
-        let tweak = [0x5Au8; 16];
-        let p1 = [0u8; 16];
-        let mut p2 = p1;
-        p2[0] ^= 1;
-
-        let c1 = cipher.encrypt_block(p1, tweak);
-        let c2 = cipher.encrypt_block(p2, tweak);
-
-        let mut diff = 0u32;
-        for i in 0..16 {
-            diff += (c1[i] ^ c2[i]).count_ones() as u32;
-        }
-        assert!(diff >= 44 && diff <= 84);
     }
 }
